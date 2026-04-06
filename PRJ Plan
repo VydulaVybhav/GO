@@ -1,0 +1,205 @@
+Phase 0: Project scaffolding and shared foundations. Set up a monorepo with three cmd/ directories (one per service) and a shared internal/ package. The shared package contains JWT validation middleware (Keycloak JWKS fetching and token verification), structured logging (using slog from the standard library), health check handlers, and graceful shutdown logic. All three services import from internal/ so you write auth and observability code once. Initialize a single go.mod at the repo root. Separately, scaffold the frontend with npm create vite@latest using the React + TypeScript template. Your repo structure looks like: cmd/aws-mcp/, cmd/k8s-mcp/, cmd/frontend/, internal/auth/, internal/logging/, frontend/.
+Phase 1: Kubernetes MCP server. Start here because it's the easiest to test locally with a kubeconfig. Build a Go binary that initializes an MCP server using modelcontextprotocol/go-sdk with Streamable HTTP transport. Register tools that wrap client-go operations: list_pods, get_pod_logs, describe_deployment, get_events, get_services, get_node_status. Each tool handler takes structured input (namespace, pod name, label selectors), calls the Kubernetes API, and returns formatted results. Use rest.InClusterConfig() for production (reads the mounted service account token) with a fallback to clientcmd.BuildConfigFromFlags() for local development. Wire in the JWT middleware so every MCP request validates the Keycloak token before reaching a tool handler. Write the Dockerfile: multi-stage build from golang:1.23-alpine, compile with CGO_ENABLED=0, copy the binary plus CA certs and passwd file onto scratch. Test locally by pointing at a dev cluster with your kubeconfig, then deploy to EKS with a ServiceAccount bound to a ClusterRole that has read access to pods, deployments, services, events, and logs.
+Phase 2: AWS MCP server. Same structure as Phase 1 but swapping client-go for aws-sdk-go-v2. Register MCP tools like list_ec2_instances, get_cloudwatch_logs, describe_s3_buckets, get_lambda_functions, get_cloudformation_stacks. Each tool handler initializes the AWS config using config.LoadDefaultConfig(), which automatically picks up IRSA credentials when running on EKS. For local development, it falls back to your ~/.aws/credentials or SSO session. The Dockerfile is identical to Phase 1. Deploy to EKS with a ServiceAccount annotated for IRSA, linked to an IAM role that has read-only access to the AWS services you're exposing. Keep the IAM policy as narrow as possible — read-only on specific resource types, scoped to specific accounts or regions if you can.
+Phase 3: Frontend — Vite + React build. Build the dashboard UI in React with TypeScript. Use a component library like shadcn/ui for the table, sidebar, badges, and log viewer components. The SPA authenticates users via Keycloak using keycloak-js or oidc-client-ts with PKCE flow — on login, Keycloak redirects back with a token that the app stores in memory. Every API call to the MCP backends attaches the JWT as a Bearer token. Build an MCP client layer in TypeScript that speaks Streamable HTTP to both backends — it sends JSON-RPC tool calls and handles streamed responses for things like log tailing. Run npm run build to produce static files in dist/. The Go frontend server in cmd/frontend/ uses embed.FS to bake in the dist/ directory and serves it with http.FileServer, plus a catch-all handler that returns index.html for SPA client-side routing. Add gzip middleware, cache headers for hashed assets, and a /healthz endpoint. Same Dockerfile pattern: build the frontend with Node in stage one, build the Go binary with the embedded assets in stage two, copy onto scratch in stage three. Final image around 10–15 MB.
+Phase 4: Deployment and networking. All three containers deploy to EKS as separate Deployments with their own Services. An ingress controller (or AWS ALB Ingress) routes traffic: / goes to the frontend, /api/aws/* proxies to the AWS MCP server, /api/k8s/* proxies to the Kubernetes MCP server. Alternatively, the Go frontend server itself acts as a reverse proxy to the two MCP backends, which keeps the MCP servers off the public internet entirely — only the frontend is exposed, and it forwards authenticated requests internally. Each Deployment gets its own ServiceAccount: the AWS MCP server's ServiceAccount has an IRSA annotation, the Kubernetes MCP server's ServiceAccount has RBAC bindings, and the frontend's ServiceAccount needs neither. All pod security contexts set runAsNonRoot: true, readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, and capabilities: drop: ["ALL"].
+Phase 5: CI/CD and security pipeline. Build all three images in CI (GitHub Actions or whatever you use). Run govulncheck on the Go modules to check for reachable vulnerabilities. Run trivy image and grype on the final scratch images — gate the pipeline on zero critical or high CVEs. Sign images with Cosign using keyless signing (OIDC identity from your CI provider). Generate SBOMs with Syft. Push to ECR with both tag and digest. Deploy via Helm chart or Kustomize that pins image digests. Set up Renovate or Dependabot for weekly Go module and npm dependency updates, with auto-merge for patch versions and PR review for minors.
+Phase 6: Observability. Since you can't shell into scratch containers, observability is your debugging surface. Emit structured JSON logs from all three services using slog. Export metrics via Prometheus /metrics endpoints (use the prometheus/client_golang library). Set up distributed tracing with OpenTelemetry — propagate trace IDs from the frontend through the MCP backends so you can follow a single user request across all three services. Send logs to CloudWatch Logs or your preferred aggregator. Build Grafana dashboards for MCP tool call latency, error rates, and Kubernetes/AWS API call patterns. This replaces the shell access you gave up by using scratch.
+The build order matters: Phase 1 first because it's the fastest feedback loop (Kubernetes is local-dev friendly), Phase 2 next since it's structurally identical, Phase 3 ties the UI together, and Phases 4–6 are infrastructure that wraps around the working application. You could have a working end-to-end prototype by the end of Phase 3, running locally with go run and npm run dev, before touching any deployment infrastructure.
+
+@import url('https://fonts.googleapis.com/css2?family=DM+Mono:ital,wght@0,300;0,400;0,500;1,300&family=Instrument+Serif:ital@0;1&display=swap');
+
+:root {
+  /* ── SURFACES ── */
+  --bg:          #f4f3ef;
+  --bg-card:     #faf9f6;
+  --bg-raised:   #eceae5;
+  --bg-active:   #e3e1dc;
+
+  /* ── INK ── */
+  --ink:         #1a1917;
+  --ink-soft:    #5c5a52;
+  --ink-muted:   #908d82;
+  --ink-ghost:   #c4c1b7;
+
+  /* ── BORDERS ── */
+  --border:       #d8d5cb;
+  --border-light: #e8e5dc;
+
+  /* ── ACCENTS ── */
+  --green:    #5a7d5f;
+  --green-bg: rgba(90,125,95,0.08);
+  --amber:    #9a7b3c;
+  --amber-bg: rgba(154,123,60,0.08);
+
+  /* ── TYPE ── */
+  --serif: 'Instrument Serif', Georgia, serif;
+  --mono:  'DM Mono', 'Courier New', monospace;
+
+  /* ── SHAPE ── */
+  --radius: 2px;
+  --ease:   cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+* { margin: 0; padding: 0; box-sizing: border-box; }
+
+html, body {
+  height: 100%;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 13px;
+  font-weight: 300;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* ── TYPOGRAPHY PATTERNS ── */
+
+/* Section labels — tiny, tracked, uppercase */
+.label {
+  font-size: 9px;
+  font-weight: 500;
+  letter-spacing: 3px;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+}
+
+/* Display titles — serif, italic */
+.title {
+  font-family: var(--serif);
+  font-size: 18px;
+  font-style: italic;
+  color: var(--ink);
+}
+
+/* Inline code */
+code {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink);
+  background: var(--bg-active);
+  padding: 1px 5px;
+  border-radius: 1px;
+}
+
+/* ── COMMON COMPONENTS ── */
+
+/* Bordered card */
+.card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-card);
+}
+
+/* Subtle hover surface */
+.hoverable {
+  transition: background 0.15s;
+}
+.hoverable:hover {
+  background: var(--bg-raised);
+}
+
+/* Status dot — breathing animation */
+.status-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--green);
+  animation: pulse 2.5s ease-in-out infinite;
+}
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.3; }
+}
+
+/* Entrance animation */
+.reveal {
+  animation: reveal-up 0.4s var(--ease) forwards;
+  opacity: 0;
+  transform: translateY(10px);
+}
+
+@keyframes reveal-up {
+  to { opacity: 1; transform: translateY(0); }
+}
+
+/* Thin scrollbar */
+::-webkit-scrollbar { width: 3px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--border); border-radius: 2px; }
+
+/* Server pill */
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font-size: 11px;
+  font-weight: 300;
+  color: var(--ink-soft);
+  transition: border-color 0.2s;
+}
+.pill:hover { border-color: var(--ink-muted); }
+
+/* Primary button */
+.btn-primary {
+  background: var(--ink);
+  color: var(--bg);
+  border: none;
+  border-radius: var(--radius);
+  font-family: var(--mono);
+  font-size: 11px;
+  cursor: pointer;
+  transition: opacity 0.15s;
+}
+.btn-primary:hover { opacity: 0.8; }
+
+/* Input field */
+.input-field {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font-family: var(--mono);
+  font-size: 13px;
+  font-weight: 300;
+  color: var(--ink);
+  outline: none;
+  transition: border-color 0.2s;
+}
+.input-field:focus { border-color: var(--ink); }
+.input-field::placeholder { color: var(--ink-ghost); }
+
+/* Status badges */
+.badge-success {
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 1.5px;
+  font-weight: 500;
+  color: var(--green);
+  background: var(--green-bg);
+  padding: 2px 7px;
+  border-radius: var(--radius);
+}
+
+.badge-pending {
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 1.5px;
+  font-weight: 500;
+  color: var(--amber);
+  background: var(--amber-bg);
+  padding: 2px 7px;
+  border-radius: var(--radius);
+}
+
+/* Divider */
+.divider {
+  height: 1px;
+  background: var(--border-light);
+}
+
+A warm parchment-tone monochrome interface with an editorial, developer-journal aesthetic. Uses Instrument Serif (italic) for display text paired with DM Mono (light weight) for all body copy. The palette is built entirely from warm grays and off-whites (#f4f3ef base, #1a1917 ink) — never pure black or pure white. Borders are muted khaki (#d8d5cb), surfaces layer subtly from background → raised → active. Status uses muted olive green (#5a7d71) and amber (#9a7b3c) — no saturated colors. All corners use a 2px border-radius. Typography uses extreme size contrast: 9px uppercase tracked labels vs 22-24px serif titles. Spacing is generous. Animations are minimal — cubic-bezier(0.16, 1, 0.3, 1) easing with subtle translateY reveals. Scrollbars are 3px thin. The overall feel is a worn notebook meets a terminal — warm, quiet, precise.

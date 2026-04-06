@@ -1,0 +1,48 @@
+services:
+
+  frontend:
+    build:
+      context: .
+      dockerfile: cmd/frontend/Dockerfile
+    ports:
+      - "${FRONTEND_PORT:-8080}:8080"
+    environment:
+      PORT: 8080
+      K8S_MCP_URL: http://k8s-mcp:8081
+      AWS_MCP_URL: http://aws-mcp:8082
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      BEDROCK_MODEL_ID: ${BEDROCK_MODEL_ID:-anthropic.claude-3-5-sonnet-20241022-v2:0}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+    depends_on:
+      - k8s-mcp
+      - aws-mcp
+
+  k8s-mcp:
+    build:
+      context: .
+      dockerfile: cmd/k8s-mcp/Dockerfile
+    ports:
+      - "${K8S_MCP_PORT:-8081}:8081"
+    environment:
+      PORT: 8081
+      KUBECONFIG: /root/.kube/config   # local dev; in-cluster uses service account
+    volumes:
+      - ${HOME}/.kube:/root/.kube:ro   # drop this volume in EKS
+
+  aws-mcp:
+    build:
+      context: .
+      dockerfile: cmd/aws-mcp/Dockerfile
+    ports:
+      - "${AWS_MCP_PORT:-8082}:8082"
+    environment:
+      PORT: 8082
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      # Local dev only — in EKS, IRSA provides credentials automatically
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+    volumes:
+      - ${HOME}/.aws:/root/.aws:ro     # drop this volume in EKS
